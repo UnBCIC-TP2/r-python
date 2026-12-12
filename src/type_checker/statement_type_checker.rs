@@ -1,10 +1,10 @@
 use std::collections::HashSet;
 
-use crate::environment::environment::Environment;
+use crate::environment::environment::{Callable, Environment};
 use crate::ir::ast::{
-    Expression, FormalArgument, FuncSignature, Function, Name, Statement, Type, ValueConstructor,
+    Expression, FuncSignature, Function, Name, Statement, Type, ValueConstructor,
 };
-use crate::type_checker::expression_type_checker::check_expr;
+use crate::type_checker::expression_type_checker::{check_capture, check_expr};
 
 type ErrorMessage = String;
 
@@ -109,36 +109,27 @@ fn check_assignment_stmt(
     env: &Environment<Type>,
 ) -> Result<Environment<Type>, ErrorMessage> {
     let mut new_env = env.clone();
-    let exp_type = check_expr(*exp.clone(), &new_env)?;
+    let exp_type = check_expr(*exp, &new_env)?;
 
-    match *exp {
-        Expression::Lambda(mut func) => {
-            func.name = name;
-            new_env = check_func_def_stmt(func, env)?;
-            Ok(new_env)
-        }
-        _ => match new_env.lookup(&name) {
-            Some((mutable, var_type)) => {
-                if !mutable {
-                    Err(format!(
-                        "[Type Error] cannot reassign '{:?}' variable, since it was declared as a constant value.",
-                        name
-                    ))
-                } else if var_type == Type::TAny {
-                    new_env.map_variable(name.clone(), true, exp_type);
-                    Ok(new_env)
-                } else if var_type == exp_type {
-                    Ok(new_env)
-                } else {
-                    Err(format!(
-                        "[Type Error] expected '{:?}', found '{:?}'.",
-                        var_type, exp_type
-                    ))
-                }
-            }
-            None => Err(format!("[Type Error] variable '{:?}' not declared.", name)),
-        },
+    let Some((mutable, var_type)) = new_env.lookup(&name) else {
+        return Err(format!("[Type Error] variable '{:?}' not declared.", name));
+    };
+    check_capture(&name, mutable, env)?;
+    if !mutable {
+        return Err(format!(
+            "[Type Error] cannot reassign '{:?}' variable, since it was declared as a constant value.",
+            name
+        ));
     }
+    if var_type == Type::TAny {
+        new_env.map_variable(name, true, exp_type);
+    } else if var_type != exp_type {
+        return Err(format!(
+            "[Type Error] expected '{:?}', found '{:?}'.",
+            var_type, exp_type
+        ));
+    }
+    Ok(new_env)
 }
 
 fn check_var_declaration_stmt(
@@ -294,6 +285,15 @@ fn check_for_stmt(
     // Determinar o tipo do elemento
     let element_type = get_iterable_element_type(&expr_type)?;
 
+    if new_env.is_outside_lambda_scope(&var) {
+        // The iterator can shadow an outer variable without capturing it.
+        new_env.push();
+        new_env.map_variable(var, false, element_type);
+        let mut loop_env = check_stmt(*stmt, &new_env)?;
+        loop_env.pop();
+        return Ok(loop_env);
+    }
+
     // Regra híbrida:
     // - Se a variável já existe, não cria novo escopo e só checa o corpo.
     // - Se não existe, mapeia a variável no escopo atual (imutável) e checa o corpo.
@@ -320,70 +320,181 @@ fn check_func_def_stmt(
     function: Function,
     env: &Environment<Type>,
 ) -> Result<Environment<Type>, ErrorMessage> {
-    let mut new_env = Environment::new();
     let func_signature = FuncSignature::from_func(&function);
-    //new_env.push(); -> Push and pop will happen in check_block_statement
-    new_env.set_current_func(&func_signature);
-    // Previous environment functions and the formal parameters are regarded as global
-    new_env.set_global_functions(env.get_all_functions());
-
-    // Ensure that each function is defined only once in current scope
-    let current_scope = env.get_current_scope();
-    if current_scope.functions.contains_key(&func_signature) {
+    if env
+        .get_current_scope()
+        .functions
+        .contains_key(&func_signature)
+    {
         return Err(format!(
             "Function {:?} is defined multiple times",
             func_signature
         ));
     }
 
-    // Ensure that no parameter names are repeated in the function's argument list
+    let mut body_env = Environment::new();
+    body_env.set_global_functions(env.get_all_functions());
+    check_function_body(&function, body_env)?;
+
+    let mut final_env = env.clone();
+    final_env.map_function(function);
+    Ok(final_env)
+}
+
+pub(super) fn check_function_body(
+    function: &Function,
+    mut body_env: Environment<Type>,
+) -> Result<(), ErrorMessage> {
+    let func_signature = FuncSignature::from_func(function);
     let mut seen_names = HashSet::new();
     for arg in &function.params {
-        if !seen_names.insert(arg.argument_name.clone()) {
+        if !seen_names.insert(&arg.argument_name) {
             return Err(format!(
                 "Duplicate parameter name '{}' found in function '{:?}'",
                 arg.argument_name, func_signature
             ));
         }
-    }
-
-    for formal_arg in function.params.iter() {
-        match formal_arg.argument_type.clone() {
-            Type::TFunction(arg_func_ret_type, arg_func_params_type) => {
-                let mut params: Vec<FormalArgument> = Vec::new();
-                let mut count: u64 = 0;
-                for arg_type in &arg_func_params_type {
-                    params.push(FormalArgument {
-                        argument_name: count.to_string(),
-                        argument_type: arg_type.clone(),
-                    });
-                    count += 1;
-                }
-                new_env.map_function(Function {
-                    name: formal_arg.argument_name.clone(),
-                    kind: *arg_func_ret_type,
-                    params: params,
-                    body: None,
-                });
-            }
-            _ => {
-                new_env.map_variable(
-                    formal_arg.argument_name.clone(),
-                    false,
-                    formal_arg.argument_type.clone(),
-                );
-            }
+        body_env.map_variable(arg.argument_name.clone(), false, arg.argument_type.clone());
+        // Nested named functions inherit the function table, including callable parameters.
+        if let Type::TFunction(_, params) = &arg.argument_type {
+            body_env.map_callable(
+                FuncSignature {
+                    name: arg.argument_name.clone(),
+                    argument_types: params.clone(),
+                },
+                Callable::Parameter(arg.argument_type.clone()),
+            );
         }
     }
 
-    new_env.map_function(function.clone());
-    if let Some(body) = function.body.clone() {
-        check_stmt(*body, &new_env)?; //new_env is only used to check function body
+    body_env.set_current_func(&func_signature);
+    body_env.expected_return_type = Some(function.kind.clone());
+    body_env.map_function(function.clone());
+    if let Some(body) = &function.body {
+        check_stmt((**body).clone(), &body_env)?;
+        let exits = statement_exits(body);
+        if exits.break_loop {
+            return Err(format!(
+                "[Type Error] 'break' used outside of a loop in {func_signature}"
+            ));
+        }
+        if exits.continue_loop {
+            return Err(format!(
+                "[Type Error] 'continue' used outside of a loop in {func_signature}"
+            ));
+        }
+        if exits.next && function.kind != Type::TVoid {
+            let name = if function.name.is_empty() {
+                "lambda".to_string()
+            } else {
+                func_signature.to_string()
+            };
+            return Err(format!(
+                "[Type Error] {name} can reach the end without returning {}",
+                function.kind
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct StatementExits {
+    next: bool,
+    break_loop: bool,
+    continue_loop: bool,
+}
+
+impl StatementExits {
+    fn next_if(next: bool) -> Self {
+        Self {
+            next,
+            ..Self::default()
+        }
     }
 
-    let mut final_env = env.clone();
-    final_env.map_function(function.clone());
-    Ok(final_env) // if function body is ok, return original env with new function
+    fn either(self, other: Self) -> Self {
+        Self {
+            next: self.next || other.next,
+            break_loop: self.break_loop || other.break_loop,
+            continue_loop: self.continue_loop || other.continue_loop,
+        }
+    }
+
+    fn then(self, statement: &Statement) -> Self {
+        if self.next {
+            Self {
+                next: false,
+                ..self
+            }
+            .either(statement_exits(statement))
+        } else {
+            self
+        }
+    }
+}
+
+// Tracks how execution can leave a statement and consumes loop controls at their loop.
+fn statement_exits(stmt: &Statement) -> StatementExits {
+    match stmt {
+        Statement::Return(_) => StatementExits::default(),
+        Statement::Break => StatementExits {
+            break_loop: true,
+            ..StatementExits::default()
+        },
+        Statement::Continue => StatementExits {
+            continue_loop: true,
+            ..StatementExits::default()
+        },
+        Statement::Sequence(first, rest) => statement_exits(first).then(rest),
+        Statement::Block(stmts) => stmts
+            .iter()
+            .fold(StatementExits::next_if(true), StatementExits::then),
+        Statement::IfThenElse(cond, then, otherwise) => {
+            branch_exits([(cond.as_ref(), then.as_ref())], otherwise.as_deref())
+        }
+        Statement::IfChain {
+            branches,
+            else_branch,
+        } => branch_exits(
+            branches
+                .iter()
+                .map(|(cond, body)| (cond.as_ref(), body.as_ref())),
+            else_branch.as_deref(),
+        ),
+        Statement::While(cond, body) => StatementExits::next_if(
+            !matches!(**cond, Expression::CTrue) || statement_exits(body).break_loop,
+        ),
+        Statement::For(_, iterable, body) => {
+            let definitely_nonempty = match iterable.as_ref() {
+                Expression::ListValue(items) | Expression::Tuple(items) => !items.is_empty(),
+                Expression::CString(text) => !text.is_empty(),
+                _ => false,
+            };
+            let exits = statement_exits(body);
+            StatementExits::next_if(
+                !definitely_nonempty || exits.next || exits.break_loop || exits.continue_loop,
+            )
+        }
+        _ => StatementExits::next_if(true),
+    }
+}
+
+fn branch_exits<'a>(
+    branches: impl IntoIterator<Item = (&'a Expression, &'a Statement)>,
+    otherwise: Option<&Statement>,
+) -> StatementExits {
+    let mut exits = StatementExits::default();
+    for (condition, body) in branches {
+        if matches!(condition, Expression::CFalse) {
+            continue;
+        }
+        exits = exits.either(statement_exits(body));
+        if matches!(condition, Expression::CTrue) {
+            return exits;
+        }
+    }
+    exits.either(otherwise.map_or_else(|| StatementExits::next_if(true), statement_exits))
 }
 
 fn check_adt_declarations_stmt(
@@ -400,30 +511,22 @@ fn check_return_stmt(
     exp: Box<Expression>,
     env: &Environment<Type>,
 ) -> Result<Environment<Type>, ErrorMessage> {
-    let new_env = env.clone();
+    let expected_type = env
+        .expected_return_type
+        .as_ref()
+        .ok_or_else(|| "Type checker: No function to return from".to_string())?;
+    let ret_type = check_expr(*exp, env)?;
 
-    assert!(new_env.scoped_function());
-
-    let ret_type = check_expr(*exp, &new_env)?;
-
-    let current_func = env.lookup_function(&env.current_func);
-
-    if current_func.is_none() {
-        return Err(format!("Type checker: No function to return from"));
-    }
-
-    let current_func = current_func.unwrap();
-
-    if ret_type != current_func.kind {
+    if &ret_type != expected_type {
         return Err(format!(
             "Error in function {}:
         Actual return type cannot be different from formal return type \n
         Actual return type: {:?} \n
         Formal return type: {:?}",
-            env.current_func, ret_type, current_func.kind
+            env.current_func, ret_type, expected_type
         ));
     }
-    return Ok(new_env);
+    Ok(env.clone())
 }
 //TODO: Apresentar Asserts
 fn check_assert(
@@ -551,6 +654,9 @@ fn merge_environments(
 
     // Get all variables defined in either environment
     for (name, (mutable2, type2)) in env2.get_all_variables() {
+        if env2.is_outside_lambda_scope(&name) {
+            continue;
+        }
         match env1.lookup(&name) {
             Some((mutable1, type1)) => {
                 // Variable exists in both branches

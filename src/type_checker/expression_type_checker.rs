@@ -1,4 +1,5 @@
-use crate::environment::environment::{Environment, FuncOrVar};
+use super::statement_type_checker::check_function_body;
+use crate::environment::environment::{Callable, Environment, FuncOrVar};
 use crate::ir::ast::{Expression, FuncSignature, Function, Name, Type};
 type ErrorMessage = String;
 
@@ -34,19 +35,21 @@ pub fn check_expr(exp: Expression, env: &Environment<Type>) -> Result<Type, Erro
         Expression::Propagate(e) => check_propagate_type(*e, env),
         Expression::ListValue(elements) => check_list_value(&elements, env),
         Expression::Tuple(elements) => check_tuple_value(&elements, env),
-        // Function call and lambda support from Sapienza branch
-        Expression::FuncCall(func_name, exp_vec) => {
-            check_func_call(func_name.clone(), exp_vec.clone(), env)
+        Expression::FuncCall(func_name, args) => check_func_call(func_name, args, env),
+        Expression::IndirectCall(target, args) => {
+            let target_type = check_expr(*target, env)?;
+            check_function_value_call(target_type, args, env)
         }
-        Expression::IndirectCall(_, _) => Err(String::from(
-            "[Type Error] indirect function calls are not supported yet.",
-        )),
-        Expression::Lambda(func) => check_lambda(&func),
+        Expression::Lambda(func) => check_lambda(&func, env),
+        Expression::FunctionValue(value) => Ok(func_to_type(value.function())),
         Expression::Constructor(name, args) => check_adt_constructor(name, args, env),
     }
 }
 
-pub fn check_lambda(func: &Function) -> Result<Type, ErrorMessage> {
+fn check_lambda(func: &Function, env: &Environment<Type>) -> Result<Type, ErrorMessage> {
+    let mut body_env = env.clone();
+    body_env.push_lambda_scope();
+    check_function_body(func, body_env)?;
     Ok(func_to_type(func))
 }
 
@@ -63,61 +66,79 @@ pub fn check_func_call(
     exp_vector: Vec<Expression>,
     env: &Environment<Type>,
 ) -> Result<Type, ErrorMessage> {
-    let mut actual_arg_types = Vec::new();
-    for arg in exp_vector.iter() {
-        match arg {
-            Expression::Var(name) => match env.lookup_var_or_func(name) {
-                Some(FuncOrVar::Var((_, var_type))) => {
-                    actual_arg_types.push(var_type);
-                }
-                Some(FuncOrVar::Func(func)) => {
-                    actual_arg_types.push(func_to_type(&func));
-                }
-                None => {
-                    return Err(format!("Identifier '{}' was never declared", name));
-                }
-            },
-            _ => {
-                let arg_type = check_expr(arg.clone(), env)?;
-                actual_arg_types.push(arg_type);
-            }
-        }
+    if let Some(FuncOrVar::Var((mutable, target_type))) = env.lookup_var_or_func(&func_name) {
+        check_capture(&func_name, mutable, env)?;
+        return check_function_value_call(target_type, exp_vector, env);
     }
+
+    let actual_arg_types = check_argument_types(exp_vector, env)?;
     let func_signature = FuncSignature {
         name: func_name.clone(),
-        argument_types: actual_arg_types.clone(),
+        argument_types: actual_arg_types,
     };
 
-    let func = env.lookup_function(&func_signature);
-    if func.is_none() {
-        if let Some(res) = check_builtin_signature(&func_name, &actual_arg_types) {
-            return res;
+    match env.lookup_callable(&func_signature) {
+        Some(Callable::Definition(func)) => return Ok(func.kind.clone()),
+        Some(Callable::Parameter(Type::TFunction(return_type, _))) => {
+            return Ok((**return_type).clone());
         }
+        _ => {}
+    }
+    if let Some(result) = check_builtin_signature(&func_name, &func_signature.argument_types) {
+        return result;
+    }
+    Err(format!(
+        "Function {:?} was called but never declared",
+        func_signature
+    ))
+}
 
+fn check_argument_types(
+    args: Vec<Expression>,
+    env: &Environment<Type>,
+) -> Result<Vec<Type>, ErrorMessage> {
+    args.into_iter()
+        .map(|arg| {
+            if let Expression::Var(name) = &arg {
+                if let Some(FuncOrVar::Func(callable)) = env.lookup_var_or_func(name) {
+                    return Ok(match callable {
+                        Callable::Definition(func) => func_to_type(&func),
+                        Callable::Parameter(ty) => ty,
+                    });
+                }
+            }
+            check_expr(arg, env)
+        })
+        .collect()
+}
+
+fn check_function_value_call(
+    target_type: Type,
+    args: Vec<Expression>,
+    env: &Environment<Type>,
+) -> Result<Type, ErrorMessage> {
+    let Type::TFunction(return_type, parameter_types) = target_type else {
         return Err(format!(
-            "Function {:?} was called but never declared",
-            func_signature
+            "[Type Error] cannot call a value of type {target_type}"
+        ));
+    };
+    if parameter_types.len() != args.len() {
+        return Err(format!(
+            "[Type Error] expected {} arguments, found {}",
+            parameter_types.len(),
+            args.len()
         ));
     }
-    let func = func.unwrap();
-
-    let mut formal_arg_types = Vec::new();
-
-    for param in func.params.iter() {
-        formal_arg_types.push(param.argument_type.clone());
-    }
-
-    for (formal_type, actual_type) in formal_arg_types.iter().zip(actual_arg_types.iter()) {
-        if formal_type != actual_type {
+    let argument_types = check_argument_types(args, env)?;
+    for (index, (expected, actual)) in parameter_types.iter().zip(&argument_types).enumerate() {
+        if expected != actual {
             return Err(format!(
-                "Mismatched types in function {:?} call \n
-            Expected:{:?}\n
-            Received: {:?}",
-                func_signature, formal_arg_types, actual_arg_types
+                "[Type Error] argument {}: expected {expected}, found {actual}",
+                index + 1
             ));
         }
     }
-    return Ok(func.kind.clone());
+    Ok(*return_type)
 }
 
 fn check_builtin_signature(
@@ -234,9 +255,28 @@ fn check_builtin_signature(
 
 fn check_var_name(name: Name, env: &Environment<Type>) -> Result<Type, ErrorMessage> {
     match env.lookup(&name) {
-        Some((_, t)) => Ok(t.clone()),
-        None => Err(format!("[Name Error] '{}' is not defined.", name)),
+        Some((mutable, t)) => {
+            check_capture(&name, mutable, env)?;
+            Ok(t)
+        }
+        None => match env.lookup_var_or_func(&name) {
+            Some(FuncOrVar::Func(Callable::Parameter(ty))) => Ok(ty),
+            _ => Err(format!("[Name Error] '{}' is not defined.", name)),
+        },
     }
+}
+
+pub(super) fn check_capture(
+    name: &Name,
+    mutable: bool,
+    env: &Environment<Type>,
+) -> Result<(), ErrorMessage> {
+    if mutable && env.is_outside_lambda_scope(name) {
+        return Err(format!(
+            "[Type Error] lambda cannot capture mutable variable '{name}'"
+        ));
+    }
+    Ok(())
 }
 
 fn check_bin_arithmetic_expression(

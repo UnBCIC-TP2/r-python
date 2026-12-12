@@ -1,7 +1,7 @@
-use super::expression_eval::{eval, ExpressionResult};
+use super::expression_eval::{check_runtime_capture, eval, ExpressionResult};
 use crate::environment::environment::Environment;
 use crate::environment::environment::TestResult;
-use crate::ir::ast::{Expression, Statement};
+use crate::ir::ast::{Expression, Name, Statement};
 use crate::stdlib::standard_library::get_metabuiltins_table;
 
 pub enum Computation {
@@ -264,43 +264,32 @@ pub fn execute(stmt: Statement, env: &Environment<Expression>) -> Result<Computa
         }
 
         Statement::Assignment(name, exp) => {
-            match *exp {
-                // Lambda assignment: treat as function definition
-                Expression::Lambda(mut func) => {
-                    func.name = name;
-                    new_env.map_function(func);
-                    Ok(Computation::Continue(new_env))
+            let value = match eval(*exp, &new_env)? {
+                ExpressionResult::Value(expr) => expr,
+                ExpressionResult::Propagate(expr) => {
+                    return Ok(Computation::PropagateError(expr, new_env));
                 }
-                other_exp => {
-                    let value = match eval(other_exp, &new_env)? {
-                        ExpressionResult::Value(expr) => expr,
-                        ExpressionResult::Propagate(expr) => {
-                            return Ok(Computation::PropagateError(expr, new_env));
-                        }
-                    };
+            };
 
-                    // Respect existing mutability; if variable exists and is immutable, propagate error
-                    match new_env.lookup(&name) {
-                        Some((is_mut, _)) => {
-                            if !is_mut {
-                                return Ok(Computation::PropagateError(
-                                    Expression::CString(format!(
-                                        "Cannot assign to immutable variable '{}'",
-                                        name
-                                    )),
-                                    new_env,
-                                ));
-                            }
-                            let _ = new_env.update_existing_variable(&name, value);
-                        }
-                        None => {
-                            // If not previously declared, create as mutable (back-compat with tests)
-                            new_env.map_variable(name, true, value);
-                        }
+            match new_env.lookup(&name) {
+                Some((mutable, _)) => {
+                    check_runtime_capture(&name, mutable, &new_env)?;
+                    if !mutable {
+                        return Ok(Computation::PropagateError(
+                            Expression::CString(format!(
+                                "Cannot assign to immutable variable '{name}'"
+                            )),
+                            new_env,
+                        ));
                     }
-                    Ok(Computation::Continue(new_env))
+                    new_env.update_existing_variable(&name, value);
+                }
+                None => {
+                    // Unchecked assignments can introduce mutable variables for compatibility.
+                    new_env.map_variable(name, true, value);
                 }
             }
+            Ok(Computation::Continue(new_env))
         }
 
         Statement::IfThenElse(cond, stmt_then, stmt_else) => {
@@ -312,15 +301,9 @@ pub fn execute(stmt: Statement, env: &Environment<Expression>) -> Result<Computa
             };
 
             match value {
-                Expression::CTrue => match *stmt_then {
-                    Statement::Block(stmts) => execute_if_block(stmts, &new_env),
-                    _ => execute(*stmt_then, &new_env),
-                },
+                Expression::CTrue => execute_scoped_statement(*stmt_then, &new_env),
                 Expression::CFalse => match stmt_else {
-                    Some(else_stmt) => match *else_stmt {
-                        Statement::Block(stmts) => execute_if_block(stmts, &new_env),
-                        _ => execute(*else_stmt, &new_env),
-                    },
+                    Some(else_stmt) => execute_scoped_statement(*else_stmt, &new_env),
                     None => Ok(Computation::Continue(new_env)),
                 },
                 _ => Err("Condition must evaluate to a boolean".to_string()),
@@ -339,38 +322,20 @@ pub fn execute(stmt: Statement, env: &Environment<Expression>) -> Result<Computa
                     }
                 };
                 match value {
-                    Expression::CTrue => {
-                        return match *body {
-                            Statement::Block(stmts) => execute_if_block(stmts, &new_env),
-                            _ => execute(*body, &new_env),
-                        };
-                    }
+                    Expression::CTrue => return execute_scoped_statement(*body, &new_env),
                     Expression::CFalse => continue,
                     _ => return Err("Condition must evaluate to a boolean".to_string()),
                 }
             }
             // No branch matched, try else
             if let Some(else_stmt) = else_branch {
-                match *else_stmt {
-                    Statement::Block(stmts) => execute_if_block(stmts, &new_env),
-                    _ => execute(*else_stmt, &new_env),
-                }
+                execute_scoped_statement(*else_stmt, &new_env)
             } else {
                 Ok(Computation::Continue(new_env))
             }
         }
 
-        Statement::Block(stmts) => {
-            // new_env.push(); <- removing push()
-            let result = execute_block(stmts, &new_env);
-            // new_env.pop(); <- removing pop()
-            // `result` already encapsulates the updated environment,
-            // So popping would have no effect on the final outcome
-            // Therefore, push and pop operations will be handled in function 'execute_block'
-            // A new function `execute_if_block` will be created specifically for executing blocks
-            // without performing push/pop operations
-            result
-        }
+        Statement::Block(stmts) => execute_block(stmts, &new_env),
 
         Statement::While(cond, stmt) => {
             let mut value = match eval(*cond.clone(), &new_env)? {
@@ -383,7 +348,7 @@ pub fn execute(stmt: Statement, env: &Environment<Expression>) -> Result<Computa
             loop {
                 match value {
                     Expression::CTrue => {
-                        match execute(*stmt.clone(), &new_env)? {
+                        match execute_scoped_statement(*stmt.clone(), &new_env)? {
                             Computation::Continue(env) => new_env = env,
                             Computation::Return(expr, env) => {
                                 return Ok(Computation::Return(expr, env))
@@ -410,128 +375,27 @@ pub fn execute(stmt: Statement, env: &Environment<Expression>) -> Result<Computa
         }
 
         Statement::For(var, expr, stmt) => {
-            let coll = match eval(*expr.clone(), &new_env)? {
-                ExpressionResult::Value(expr) => expr,
-                ExpressionResult::Propagate(expr) => {
-                    return Ok(Computation::PropagateError(expr, new_env))
+            let collection = match eval(*expr, &new_env)? {
+                ExpressionResult::Value(value) => value,
+                ExpressionResult::Propagate(error) => {
+                    return Ok(Computation::PropagateError(error, new_env))
                 }
             };
 
-            match coll {
-                // List of values
-                Expression::ListValue(items) => {
-                    for item in items {
-                        // Bind loop variable in a transient manner: shadow during iteration
-                        // Save previous binding (if any)
-                        let prev = new_env.lookup(&var.clone());
-                        new_env.map_variable(var.clone(), false, item);
-                        match execute(*stmt.clone(), &new_env)? {
-                            Computation::Continue(env) => new_env = env,
-                            Computation::Return(expr, env) => {
-                                return Ok(Computation::Return(expr, env))
-                            }
-                            Computation::PropagateError(expr, env) => {
-                                return Ok(Computation::PropagateError(expr, env))
-                            }
-                            Computation::BreakLoop(env) => return Ok(Computation::Continue(env)),
-                            Computation::ContinueLoop(env) => {
-                                new_env = env;
-                                continue;
-                            }
-                        }
-                        // Restore previous binding after each iteration
-                        let _ = new_env.remove_variable(&var.clone());
-                        if let Some((was_mut, old_val)) = prev {
-                            new_env.map_variable(var.clone(), was_mut, old_val);
-                        }
-                    }
-                    Ok(Computation::Continue(new_env))
+            match collection {
+                Expression::ListValue(items) | Expression::Tuple(items) => {
+                    execute_for_items(items, &var, &stmt, new_env)
                 }
-
-                // String - itera sobre caracteres
-                Expression::CString(s) => {
-                    for ch in s.chars() {
-                        let char_value = Expression::CString(ch.to_string());
-                        let prev = new_env.lookup(&var.clone());
-                        new_env.map_variable(var.clone(), false, char_value);
-                        match execute(*stmt.clone(), &new_env)? {
-                            Computation::Continue(env) => new_env = env,
-                            Computation::Return(expr, env) => {
-                                return Ok(Computation::Return(expr, env))
-                            }
-                            Computation::PropagateError(expr, env) => {
-                                return Ok(Computation::PropagateError(expr, env))
-                            }
-                            Computation::BreakLoop(env) => return Ok(Computation::Continue(env)),
-                            Computation::ContinueLoop(env) => {
-                                new_env = env;
-                                continue;
-                            }
-                        }
-                        let _ = new_env.remove_variable(&var.clone());
-                        if let Some((was_mut, old_val)) = prev {
-                            new_env.map_variable(var.clone(), was_mut, old_val);
-                        }
-                    }
-                    Ok(Computation::Continue(new_env))
-                }
-
-                // Tupla
-                Expression::Tuple(items) => {
-                    for item in items {
-                        let prev = new_env.lookup(&var.clone());
-                        new_env.map_variable(var.clone(), false, item);
-                        match execute(*stmt.clone(), &new_env)? {
-                            Computation::Continue(env) => new_env = env,
-                            Computation::Return(expr, env) => {
-                                return Ok(Computation::Return(expr, env))
-                            }
-                            Computation::PropagateError(expr, env) => {
-                                return Ok(Computation::PropagateError(expr, env))
-                            }
-                            Computation::BreakLoop(env) => return Ok(Computation::Continue(env)),
-                            Computation::ContinueLoop(env) => {
-                                new_env = env;
-                                continue;
-                            }
-                        }
-                        let _ = new_env.remove_variable(&var.clone());
-                        if let Some((was_mut, old_val)) = prev {
-                            new_env.map_variable(var.clone(), was_mut, old_val);
-                        }
-                    }
-                    Ok(Computation::Continue(new_env))
-                }
-
-                // Constructor
+                Expression::CString(text) => execute_for_items(
+                    text.chars().map(|ch| Expression::CString(ch.to_string())),
+                    &var,
+                    &stmt,
+                    new_env,
+                ),
                 Expression::Constructor(_, items) => {
-                    for item_expr in items {
-                        let item_value = *item_expr.clone();
-                        let prev = new_env.lookup(&var.clone());
-                        new_env.map_variable(var.clone(), false, item_value);
-                        match execute(*stmt.clone(), &new_env)? {
-                            Computation::Continue(env) => new_env = env,
-                            Computation::Return(expr, env) => {
-                                return Ok(Computation::Return(expr, env))
-                            }
-                            Computation::PropagateError(expr, env) => {
-                                return Ok(Computation::PropagateError(expr, env))
-                            }
-                            Computation::BreakLoop(env) => return Ok(Computation::Continue(env)),
-                            Computation::ContinueLoop(env) => {
-                                new_env = env;
-                                continue;
-                            }
-                        }
-                        let _ = new_env.remove_variable(&var.clone());
-                        if let Some((was_mut, old_val)) = prev {
-                            new_env.map_variable(var.clone(), was_mut, old_val);
-                        }
-                    }
-                    Ok(Computation::Continue(new_env))
+                    execute_for_items(items.into_iter().map(|item| *item), &var, &stmt, new_env)
                 }
-
-                _ => Err(String::from("Cannot iterate over provided expression")),
+                _ => Err("Cannot iterate over provided expression".into()),
             }
         }
 
@@ -598,6 +462,55 @@ pub fn execute(stmt: Statement, env: &Environment<Expression>) -> Result<Computa
     }
 }
 
+pub(super) fn execute_scoped_statement(
+    stmt: Statement,
+    env: &Environment<Expression>,
+) -> Result<Computation, String> {
+    let Statement::Block(stmts) = stmt else {
+        return execute(stmt, env);
+    };
+    let mut local_env = env.clone();
+    local_env.push();
+    let mut result = execute_block(stmts, &local_env)?;
+    match &mut result {
+        Computation::Continue(env)
+        | Computation::Return(_, env)
+        | Computation::PropagateError(_, env)
+        | Computation::BreakLoop(env)
+        | Computation::ContinueLoop(env) => env.pop(),
+    }
+    Ok(result)
+}
+
+fn execute_for_items(
+    items: impl IntoIterator<Item = Expression>,
+    var: &Name,
+    body: &Statement,
+    mut env: Environment<Expression>,
+) -> Result<Computation, String> {
+    // An outer variable should become visible at its original depth again after the loop.
+    let previous = env.get_current_scope().variables.get(var).cloned();
+    for item in items {
+        env.map_variable(var.clone(), false, item);
+        let (next_env, stop) = match execute_scoped_statement(body.clone(), &env)? {
+            Computation::Continue(next_env) | Computation::ContinueLoop(next_env) => {
+                (next_env, false)
+            }
+            Computation::BreakLoop(next_env) => (next_env, true),
+            exit => return Ok(exit),
+        };
+        env = next_env;
+        env.remove_variable(var);
+        if let Some((mutable, value)) = &previous {
+            env.map_variable(var.clone(), *mutable, value.clone());
+        }
+        if stop {
+            break;
+        }
+    }
+    Ok(Computation::Continue(env))
+}
+
 pub fn execute_block(
     stmts: Vec<Statement>,
     env: &Environment<Expression>,
@@ -625,22 +538,7 @@ pub fn execute_if_block(
     stmts: Vec<Statement>,
     env: &Environment<Expression>,
 ) -> Result<Computation, String> {
-    let mut current_env = env.clone();
-
-    for stmt in stmts {
-        match execute(stmt, &current_env)? {
-            Computation::Continue(new_env) => current_env = new_env,
-            Computation::Return(expr, new_env) => {
-                return Ok(Computation::Return(expr, new_env));
-            }
-            Computation::PropagateError(expr, new_env) => {
-                return Ok(Computation::PropagateError(expr, new_env))
-            }
-            Computation::BreakLoop(env) => return Ok(Computation::BreakLoop(env)),
-            Computation::ContinueLoop(env) => return Ok(Computation::ContinueLoop(env)),
-        }
-    }
-    Ok(Computation::Continue(current_env))
+    execute_scoped_statement(Statement::Block(stmts), env)
 }
 
 #[cfg(test)]

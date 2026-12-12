@@ -160,7 +160,7 @@ asserttrue(result == 120, "5! should be 120");
 
 ### Lambdas
 
-Anonymous functions can be assigned to variables or passed as arguments.
+Anonymous functions can be stored in variables, passed as arguments, or returned from other functions.
 
 ```text
 def apply(f: fn(Int, Int) -> Int, a: Int, b: Int) -> Int:
@@ -170,7 +170,17 @@ end;
 val sum = apply(lambda (a: Int, b: Int) -> Int: return a + b end, 2, 3);
 ```
 
-> **Current limitation:** Lambdas are supported as first-class function values (especially when passed as arguments to functions expecting a `fn(...) -> ...` type), but calling a lambda *via a variable name* is not fully supported yet in all contexts. Prefer `def` for named functions, or pass lambdas directly as arguments.
+A lambda is evaluated in the scope where it is written. The resulting closure keeps a copy of the visible immutable bindings, including `val` declarations and parameters. A lambda can declare and reassign its own `var` bindings. Accessing a captured `var` is an error.
+
+```text
+def make_adder(n: Int) -> fn(Int) -> Int:
+    return lambda (x: Int) -> Int: return x + n end;
+end;
+
+val add5 = make_adder(5);
+asserttrue(add5(10) == 15, "add5 remembers its own n");
+asserttrue(make_adder(20)(10) == 30, "call the returned function directly");
+```
 
 ---
 

@@ -591,14 +591,14 @@ mod closure_tests {
 
     #[test]
     fn test_program_with_closure_factory_and_chained_call() {
-        let input = r#"def make_adder(n: Int) -> Int:
+        let input = r#"def make_adder(n: Int) -> fn(Int) -> Int:
     return lambda (x: Int) -> Int: return x + n end;
 end;
 val r = make_adder(5)(10);"#;
         let expected = vec![
             Statement::FuncDef(Function {
                 name: "make_adder".to_string(),
-                kind: Type::TInteger,
+                kind: Type::TFunction(Box::new(Type::TInteger), vec![Type::TInteger]),
                 params: vec![FormalArgument::new("n".to_string(), Type::TInteger)],
                 body: Some(Box::new(Statement::Block(vec![Statement::Return(
                     Box::new(Expression::Lambda(Function {

@@ -183,6 +183,7 @@ impl Expression {
 
             // Lambda expressions
             Expression::Lambda(_func) => text("<lambda>"),
+            Expression::FunctionValue(_) => text("<function>"),
 
             // Tuple formatting: (a, b, c). Para 1 elemento usar (x,) se desejado (aqui seguimos Python style)
             Expression::Tuple(elements) => {
