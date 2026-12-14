@@ -1,8 +1,44 @@
-use super::statement_execute::Computation;
-use crate::environment::environment::{Environment, FuncOrVar};
-use crate::ir::ast::{Expression, FuncSignature, Name, Statement, Type};
+use std::fmt;
+use std::ops::ControlFlow;
+use std::rc::Rc;
+
+use super::statement_execute::{execute_scoped_statement, Computation};
+use crate::environment::environment::{Callable, Environment, FuncOrVar};
+use crate::ir::ast::{Expression, FuncSignature, Function, Name, Statement, Type};
 use crate::stdlib::standard_library::get_metabuiltins_table;
 use crate::type_checker::check_expr;
+
+pub enum FunctionValue {
+    Named(Function),
+    Closure {
+        function: Function,
+        captured: Environment<Expression>,
+    },
+}
+
+impl FunctionValue {
+    pub(crate) fn function(&self) -> &Function {
+        match self {
+            Self::Named(function) | Self::Closure { function, .. } => function,
+        }
+    }
+}
+
+impl fmt::Debug for FunctionValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Named(function) => write!(f, "<function {}>", function.name),
+            Self::Closure { .. } => f.write_str("<closure>"),
+        }
+    }
+}
+
+impl PartialEq for FunctionValue {
+    fn eq(&self, other: &Self) -> bool {
+        // Used by Rust's AST equality. R-Python equality does not compare function values.
+        std::ptr::eq(self, other)
+    }
+}
 
 #[derive(Debug, PartialEq, Clone)]
 pub enum ExpressionResult {
@@ -34,6 +70,17 @@ pub fn eval(exp: Expression, env: &Environment<Expression>) -> Result<Expression
         Expression::IsError(e) => eval_iserror_expression(*e, env),
         Expression::IsNothing(e) => eval_isnothing_expression(*e, env),
         Expression::FuncCall(name, args) => eval_function_call(name, args, env),
+        Expression::IndirectCall(target, args) => match eval(*target, env)? {
+            ExpressionResult::Value(target) => eval_function_value_call(target, args, env),
+            propagated @ ExpressionResult::Propagate(_) => Ok(propagated),
+        },
+        Expression::Lambda(function) => Ok(ExpressionResult::Value(Expression::FunctionValue(
+            Rc::new(FunctionValue::Closure {
+                function,
+                captured: env.capture_immutables(&Expression::CVoid),
+            }),
+        ))),
+        value @ Expression::FunctionValue(_) => Ok(ExpressionResult::Value(value)),
         Expression::ListValue(values) => eval_list_value(values, env),
         Expression::Tuple(values) => eval_tuple_value(values, env),
         _ if is_constant(exp.clone()) => Ok(ExpressionResult::Value(exp)),
@@ -453,507 +500,248 @@ pub fn eval_lookup(
     env: &Environment<Expression>,
 ) -> Result<ExpressionResult, String> {
     match env.lookup(&name) {
-        Some((_, value)) => Ok(ExpressionResult::Value(value.clone())),
-        None => Err(format!("Variable '{}' not found", name)),
+        Some((mutable, value)) => {
+            check_runtime_capture(&name, mutable, env)?;
+            Ok(ExpressionResult::Value(value))
+        }
+        None => match env.lookup_var_or_func(&name) {
+            Some(FuncOrVar::Func(Callable::Parameter(value))) => Ok(ExpressionResult::Value(value)),
+            _ => Err(format!("Variable '{}' not found", name)),
+        },
     }
 }
 
-// Function call
+pub(super) fn check_runtime_capture(
+    name: &Name,
+    mutable: bool,
+    env: &Environment<Expression>,
+) -> Result<(), String> {
+    if mutable && env.is_outside_lambda_scope(name) {
+        return Err(format!("lambda cannot capture mutable variable '{name}'"));
+    }
+    Ok(())
+}
+
 pub fn eval_function_call(
     func_name: Name,
     args: Vec<Expression>,
     env: &Environment<Expression>,
 ) -> Result<ExpressionResult, String> {
-    let mut actual_arg_values = Vec::new();
-    let mut actual_arg_types = Vec::new();
-    for arg in args.iter() {
-        match arg {
-            Expression::Var(name) => match env.lookup_var_or_func(name) {
-                Some(FuncOrVar::Var((_, _var_exp))) => match eval_lookup(name.to_string(), env)? {
-                    ExpressionResult::Propagate(expr) => {
-                        return Ok(ExpressionResult::Propagate(expr));
-                    }
-                    ExpressionResult::Value(expr) => {
-                        actual_arg_values.push(expr);
-                    }
-                },
-                Some(FuncOrVar::Func(func)) => {
-                    actual_arg_values.push(Expression::Lambda(func));
-                }
-                None => return Err(format!("Identifier '{}' was never declared", name)),
-            },
-            Expression::Lambda(func) => {
-                actual_arg_values.push(Expression::Lambda(func.clone()));
-            }
-            _ => match eval(arg.clone(), env)? {
-                ExpressionResult::Value(expr) => {
-                    actual_arg_values.push(expr);
-                }
-                ExpressionResult::Propagate(expr) => {
-                    return Ok(ExpressionResult::Propagate(expr));
-                }
-            },
-        }
-    }
-    for value in &actual_arg_values {
-        actual_arg_types.push(check_expr(value.clone(), &Environment::<Type>::new())?);
+    if let Some(FuncOrVar::Var((mutable, target))) = env.lookup_var_or_func(&func_name) {
+        check_runtime_capture(&func_name, mutable, env)?;
+        return eval_function_value_call(target, args, env);
     }
 
-    let func_signature = FuncSignature {
-        name: func_name.clone(),
-        argument_types: actual_arg_types.clone(),
+    let values = match eval_call_arguments(args, env)? {
+        ControlFlow::Continue(values) => values,
+        ControlFlow::Break(error) => return Ok(ExpressionResult::Propagate(error)),
     };
-    match env.lookup_function(&func_signature).cloned() {
-        Some(func) => {
-            let mut new_env = Environment::new();
+    let signature = FuncSignature {
+        name: func_name,
+        argument_types: runtime_argument_types(&values)?,
+    };
+    match env.lookup_callable(&signature) {
+        Some(Callable::Definition(function)) => {
+            call_function(function, values, named_call_environment(env))
+        }
+        Some(Callable::Parameter(Expression::FunctionValue(value))) => {
+            call_function_value(value, values, env)
+        }
+        Some(Callable::Parameter(_)) => {
+            Err(format!("Parameter '{}' is not callable", signature.name))
+        }
+        None => eval_builtin(&signature.name, values),
+    }
+}
 
-            new_env.set_current_func(&func_signature);
-            // Functions from the outer environment must be propagated to new_env to ensure access to external functions within the function body.
-            // This also allows the function to reference itself, which enables recursion
-            new_env.set_global_functions(env.get_all_functions());
+fn eval_function_value_call(
+    target: Expression,
+    args: Vec<Expression>,
+    caller: &Environment<Expression>,
+) -> Result<ExpressionResult, String> {
+    let Expression::FunctionValue(value) = target else {
+        return Err("Call target must be a function".into());
+    };
+    let values = match eval_call_arguments(args, caller)? {
+        ControlFlow::Continue(values) => values,
+        ControlFlow::Break(error) => return Ok(ExpressionResult::Propagate(error)),
+    };
+    call_function_value(&value, values, caller)
+}
 
-            for (formal_arg, value) in func.params.iter().zip(actual_arg_values.iter()) {
-                match formal_arg.argument_type {
-                    Type::TFunction(..) => {
-                        match value {
-                            Expression::Lambda(arg_func) => {
-                                let mut inner_func = arg_func.clone();
-                                inner_func.name = formal_arg.argument_name.clone();
-                                new_env.map_function(inner_func);
-                            }
-                            //This will never happen, but I need to cover all cases, otherwise it won't compile
-                            _ => {
-                                return Err(format!(
-                                    "[Runtime Error] Function {:?} expected another function as argument, but received a non functional argument",
-                                    func_signature
-                                ));
-                            }
-                        }
+fn eval_call_arguments(
+    args: Vec<Expression>,
+    env: &Environment<Expression>,
+) -> Result<ControlFlow<Expression, Vec<Expression>>, String> {
+    let mut values = Vec::with_capacity(args.len());
+    for arg in args {
+        // Named definitions can be passed as arguments, as in apply(double, 5).
+        if let Expression::Var(name) = &arg {
+            if let Some(FuncOrVar::Func(callable)) = env.lookup_var_or_func(name) {
+                let value = match callable {
+                    Callable::Definition(function) => {
+                        Expression::FunctionValue(Rc::new(FunctionValue::Named(function)))
                     }
-                    _ => {
-                        new_env.map_variable(
-                            formal_arg.argument_name.clone(),
-                            false,
-                            value.clone(),
-                        );
-                    }
-                }
-            }
-
-            // Execute the body of the function.
-            match super::statement_execute::execute(*func.body.as_ref().unwrap().clone(), &new_env)
-            {
-                Ok(Computation::Continue(_)) => Err("Function did not return a value".to_string()),
-                Ok(Computation::Return(value, _final_env)) => Ok(ExpressionResult::Value(value)),
-                Ok(Computation::PropagateError(value, _)) => Ok(ExpressionResult::Propagate(value)),
-                Ok(Computation::BreakLoop(_)) => Err("'break' used outside of a loop".to_string()),
-                Ok(Computation::ContinueLoop(_)) => {
-                    Err("'continue' used outside of a loop".to_string())
-                }
-                Err(e) => Err(e),
+                    Callable::Parameter(value) => value,
+                };
+                values.push(value);
+                continue;
             }
         }
-        None => {
-            // Se não for função definida pelo usuário, tenta despachar para a stdlib
-            let table = get_metabuiltins_table();
-            if let Some(meta_fn) = table.get(&func_name) {
-                let mut meta_env: Environment<Expression> = Environment::new();
-
-                match func_name.as_str() {
-                    // tuple_get(value, index) -> any (element) or error string
-                    "tuple_get" => {
-                        if args.len() != 2 {
-                            return Err(
-                                "[Runtime Error] tuple_get expects exactly 2 arguments".into()
-                            );
-                        }
-
-                        let value = match eval(args[0].clone(), env)? {
-                            ExpressionResult::Value(v) => v,
-                            ExpressionResult::Propagate(e) => {
-                                return Ok(ExpressionResult::Propagate(e))
-                            }
-                        };
-                        let index = match eval(args[1].clone(), env)? {
-                            ExpressionResult::Value(v) => v,
-                            ExpressionResult::Propagate(e) => {
-                                return Ok(ExpressionResult::Propagate(e))
-                            }
-                        };
-
-                        meta_env.map_variable("value".to_string(), false, value);
-                        meta_env.map_variable("index".to_string(), false, index);
-
-                        let stmt = meta_fn(&mut meta_env);
-                        if let Statement::Return(expr) = stmt {
-                            Ok(ExpressionResult::Value(*expr))
-                        } else {
-                            Err("[Runtime Error] tuple_get builtin did not return a value".into())
-                        }
-                    }
-
-                    // input([prompt]) -> String
-                    "input" => {
-                        if let Some(prompt_expr) = args.get(0) {
-                            let prompt_val = match eval(prompt_expr.clone(), env)? {
-                                ExpressionResult::Value(Expression::CString(s)) => {
-                                    Expression::CString(s)
-                                }
-                                ExpressionResult::Value(v) => {
-                                    // Fallback simples: usa Debug para montar string
-                                    Expression::CString(format!("{:?}", v))
-                                }
-                                ExpressionResult::Propagate(e) => {
-                                    return Ok(ExpressionResult::Propagate(e))
-                                }
-                            };
-                            meta_env.map_variable("prompt".to_string(), false, prompt_val);
-                        }
-
-                        let stmt = meta_fn(&mut meta_env);
-                        if let Statement::Return(expr) = stmt {
-                            Ok(ExpressionResult::Value(*expr))
-                        } else {
-                            Err("[Runtime Error] input builtin did not return a value".into())
-                        }
-                    }
-
-                    // print(value) -> Unit, com efeito em stdout
-                    "print" => {
-                        if args.len() != 1 {
-                            return Err("[Runtime Error] print expects exactly 1 argument".into());
-                        }
-                        let val = match eval(args[0].clone(), env)? {
-                            ExpressionResult::Value(v) => v,
-                            ExpressionResult::Propagate(e) => {
-                                return Ok(ExpressionResult::Propagate(e))
-                            }
-                        };
-                        meta_env.map_variable("value".to_string(), false, val);
-                        let _ = meta_fn(&mut meta_env);
-                        Ok(ExpressionResult::Value(Expression::CVoid))
-                    }
-
-                    // input_int([prompt]) -> Integer or error string
-                    "input_int" => {
-                        if let Some(prompt_expr) = args.get(0) {
-                            let prompt_val = match eval(prompt_expr.clone(), env)? {
-                                ExpressionResult::Value(Expression::CString(s)) => {
-                                    Expression::CString(s)
-                                }
-                                ExpressionResult::Value(v) => {
-                                    Expression::CString(format!("{:?}", v))
-                                }
-                                ExpressionResult::Propagate(e) => {
-                                    return Ok(ExpressionResult::Propagate(e))
-                                }
-                            };
-                            meta_env.map_variable("prompt".to_string(), false, prompt_val);
-                        }
-
-                        let stmt = meta_fn(&mut meta_env);
-                        if let Statement::Return(expr) = stmt {
-                            Ok(ExpressionResult::Value(*expr))
-                        } else {
-                            Err("[Runtime Error] input_int builtin did not return a value".into())
-                        }
-                    }
-
-                    // input_real([prompt]) -> Real or error string
-                    "input_real" => {
-                        if let Some(prompt_expr) = args.get(0) {
-                            let prompt_val = match eval(prompt_expr.clone(), env)? {
-                                ExpressionResult::Value(Expression::CString(s)) => {
-                                    Expression::CString(s)
-                                }
-                                ExpressionResult::Value(v) => {
-                                    Expression::CString(format!("{:?}", v))
-                                }
-                                ExpressionResult::Propagate(e) => {
-                                    return Ok(ExpressionResult::Propagate(e))
-                                }
-                            };
-                            meta_env.map_variable("prompt".to_string(), false, prompt_val);
-                        }
-
-                        let stmt = meta_fn(&mut meta_env);
-                        if let Statement::Return(expr) = stmt {
-                            Ok(ExpressionResult::Value(*expr))
-                        } else {
-                            Err("[Runtime Error] input_real builtin did not return a value".into())
-                        }
-                    }
-
-                    // to_string(value) -> String
-                    "to_string" => {
-                        if args.len() != 1 {
-                            return Err(
-                                "[Runtime Error] to_string expects exactly 1 argument".into()
-                            );
-                        }
-
-                        let val = match eval(args[0].clone(), env)? {
-                            ExpressionResult::Value(v) => v,
-                            ExpressionResult::Propagate(e) => {
-                                return Ok(ExpressionResult::Propagate(e))
-                            }
-                        };
-                        meta_env.map_variable("value".to_string(), false, val);
-                        let stmt = meta_fn(&mut meta_env);
-                        if let Statement::Return(expr) = stmt {
-                            Ok(ExpressionResult::Value(*expr))
-                        } else {
-                            Err("[Runtime Error] to_string builtin did not return a value".into())
-                        }
-                    }
-
-                    // len(value) -> Int or error string
-                    "len" => {
-                        if args.len() != 1 {
-                            return Err("[Runtime Error] len expects exactly 1 argument".into());
-                        }
-
-                        let val = match eval(args[0].clone(), env)? {
-                            ExpressionResult::Value(v) => v,
-                            ExpressionResult::Propagate(e) => {
-                                return Ok(ExpressionResult::Propagate(e))
-                            }
-                        };
-
-                        meta_env.map_variable("value".to_string(), false, val);
-                        let stmt = meta_fn(&mut meta_env);
-                        if let Statement::Return(expr) = stmt {
-                            Ok(ExpressionResult::Value(*expr))
-                        } else {
-                            Err("[Runtime Error] len builtin did not return a value".into())
-                        }
-                    }
-
-                    // print_line(value) -> Unit
-                    "print_line" => {
-                        if args.len() != 1 {
-                            return Err(
-                                "[Runtime Error] print_line expects exactly 1 argument".into()
-                            );
-                        }
-                        let val = match eval(args[0].clone(), env)? {
-                            ExpressionResult::Value(v) => v,
-                            ExpressionResult::Propagate(e) => {
-                                return Ok(ExpressionResult::Propagate(e))
-                            }
-                        };
-                        meta_env.map_variable("value".to_string(), false, val);
-                        let _ = meta_fn(&mut meta_env);
-                        Ok(ExpressionResult::Value(Expression::CVoid))
-                    }
-
-                    // join(values, sep) -> String
-                    "join" => {
-                        if args.len() != 2 {
-                            return Err("[Runtime Error] join expects exactly 2 arguments".into());
-                        }
-
-                        let values_val = match eval(args[0].clone(), env)? {
-                            ExpressionResult::Value(v) => v,
-                            ExpressionResult::Propagate(e) => {
-                                return Ok(ExpressionResult::Propagate(e))
-                            }
-                        };
-                        let sep_val = match eval(args[1].clone(), env)? {
-                            ExpressionResult::Value(v) => v,
-                            ExpressionResult::Propagate(e) => {
-                                return Ok(ExpressionResult::Propagate(e))
-                            }
-                        };
-
-                        meta_env.map_variable("values".to_string(), false, values_val);
-                        meta_env.map_variable("sep".to_string(), false, sep_val);
-                        let stmt = meta_fn(&mut meta_env);
-                        if let Statement::Return(expr) = stmt {
-                            Ok(ExpressionResult::Value(*expr))
-                        } else {
-                            Err("[Runtime Error] join builtin did not return a value".into())
-                        }
-                    }
-
-                    // to_int(value) -> Int or error string
-                    "to_int" => {
-                        if args.len() != 1 {
-                            return Err("[Runtime Error] to_int expects exactly 1 argument".into());
-                        }
-
-                        let val = match eval(args[0].clone(), env)? {
-                            ExpressionResult::Value(v) => v,
-                            ExpressionResult::Propagate(e) => {
-                                return Ok(ExpressionResult::Propagate(e))
-                            }
-                        };
-                        meta_env.map_variable("value".to_string(), false, val);
-                        let stmt = meta_fn(&mut meta_env);
-                        if let Statement::Return(expr) = stmt {
-                            Ok(ExpressionResult::Value(*expr))
-                        } else {
-                            Err("[Runtime Error] to_int builtin did not return a value".into())
-                        }
-                    }
-
-                    // to_real(value) -> Real or error string
-                    "to_real" => {
-                        if args.len() != 1 {
-                            return Err("[Runtime Error] to_real expects exactly 1 argument".into());
-                        }
-
-                        let val = match eval(args[0].clone(), env)? {
-                            ExpressionResult::Value(v) => v,
-                            ExpressionResult::Propagate(e) => {
-                                return Ok(ExpressionResult::Propagate(e))
-                            }
-                        };
-                        meta_env.map_variable("value".to_string(), false, val);
-                        let stmt = meta_fn(&mut meta_env);
-                        if let Statement::Return(expr) = stmt {
-                            Ok(ExpressionResult::Value(*expr))
-                        } else {
-                            Err("[Runtime Error] to_real builtin did not return a value".into())
-                        }
-                    }
-
-                    // to_string_fixed(value, places) -> String
-                    "to_string_fixed" => {
-                        if args.len() != 2 {
-                            return Err(
-                                "[Runtime Error] to_string_fixed expects exactly 2 arguments"
-                                    .into(),
-                            );
-                        }
-
-                        let val = match eval(args[0].clone(), env)? {
-                            ExpressionResult::Value(v) => v,
-                            ExpressionResult::Propagate(e) => {
-                                return Ok(ExpressionResult::Propagate(e))
-                            }
-                        };
-                        let places = match eval(args[1].clone(), env)? {
-                            ExpressionResult::Value(v) => v,
-                            ExpressionResult::Propagate(e) => {
-                                return Ok(ExpressionResult::Propagate(e))
-                            }
-                        };
-
-                        meta_env.map_variable("value".to_string(), false, val);
-                        meta_env.map_variable("places".to_string(), false, places);
-                        let stmt = meta_fn(&mut meta_env);
-                        if let Statement::Return(expr) = stmt {
-                            Ok(ExpressionResult::Value(*expr))
-                        } else {
-                            Err(
-                                "[Runtime Error] to_string_fixed builtin did not return a value"
-                                    .into(),
-                            )
-                        }
-                    }
-
-                    // str_concat(left, right) -> String
-                    "str_concat" => {
-                        if args.len() != 2 {
-                            return Err(
-                                "[Runtime Error] str_concat expects exactly 2 arguments".into()
-                            );
-                        }
-
-                        let left_val = match eval(args[0].clone(), env)? {
-                            ExpressionResult::Value(v) => v,
-                            ExpressionResult::Propagate(e) => {
-                                return Ok(ExpressionResult::Propagate(e))
-                            }
-                        };
-                        let right_val = match eval(args[1].clone(), env)? {
-                            ExpressionResult::Value(v) => v,
-                            ExpressionResult::Propagate(e) => {
-                                return Ok(ExpressionResult::Propagate(e))
-                            }
-                        };
-
-                        meta_env.map_variable("left".to_string(), false, left_val);
-                        meta_env.map_variable("right".to_string(), false, right_val);
-                        let stmt = meta_fn(&mut meta_env);
-                        if let Statement::Return(expr) = stmt {
-                            Ok(ExpressionResult::Value(*expr))
-                        } else {
-                            Err("[Runtime Error] str_concat builtin did not return a value".into())
-                        }
-                    }
-
-                    // open(path, [mode], [content]) -> String ou Unit
-                    "open" => {
-                        if args.is_empty() {
-                            return Err(
-                                "[Runtime Error] open expects at least 1 argument (path)".into()
-                            );
-                        }
-
-                        // path
-                        let path_val = match eval(args[0].clone(), env)? {
-                            ExpressionResult::Value(Expression::CString(s)) => {
-                                Expression::CString(s)
-                            }
-                            ExpressionResult::Value(_) => {
-                                return Err("[Runtime Error] open path must be a string".into());
-                            }
-                            ExpressionResult::Propagate(e) => {
-                                return Ok(ExpressionResult::Propagate(e))
-                            }
-                        };
-                        meta_env.map_variable("path".to_string(), false, path_val);
-
-                        // mode (opcional)
-                        if args.len() >= 2 {
-                            let mode_val = match eval(args[1].clone(), env)? {
-                                ExpressionResult::Value(Expression::CString(s)) => {
-                                    Expression::CString(s)
-                                }
-                                ExpressionResult::Value(_) => {
-                                    return Err("[Runtime Error] open mode must be a string".into());
-                                }
-                                ExpressionResult::Propagate(e) => {
-                                    return Ok(ExpressionResult::Propagate(e))
-                                }
-                            };
-                            meta_env.map_variable("mode".to_string(), false, mode_val);
-                        }
-
-                        // content (opcional, para 'w' / 'a')
-                        if args.len() >= 3 {
-                            let content_val = match eval(args[2].clone(), env)? {
-                                ExpressionResult::Value(Expression::CString(s)) => {
-                                    Expression::CString(s)
-                                }
-                                ExpressionResult::Value(_) => {
-                                    return Err(
-                                        "[Runtime Error] open content must be a string".into()
-                                    );
-                                }
-                                ExpressionResult::Propagate(e) => {
-                                    return Ok(ExpressionResult::Propagate(e))
-                                }
-                            };
-                            meta_env.map_variable("content".to_string(), false, content_val);
-                        }
-
-                        let stmt = meta_fn(&mut meta_env);
-                        if let Statement::Return(expr) = stmt {
-                            Ok(ExpressionResult::Value(*expr))
-                        } else {
-                            Err("[Runtime Error] open builtin did not return a value".into())
-                        }
-                    }
-
-                    _ => Err(format!("Function {} not found", func_name)),
-                }
-            } else {
-                Err(format!("Function {} not found", func_name))
-            }
+        match eval(arg, env)? {
+            ExpressionResult::Value(value) => values.push(value),
+            ExpressionResult::Propagate(error) => return Ok(ControlFlow::Break(error)),
         }
+    }
+    Ok(ControlFlow::Continue(values))
+}
+
+fn runtime_argument_types(values: &[Expression]) -> Result<Vec<Type>, String> {
+    let env = Environment::new();
+    values
+        .iter()
+        .map(|value| check_expr(value.clone(), &env))
+        .collect()
+}
+
+fn call_function_value(
+    value: &FunctionValue,
+    args: Vec<Expression>,
+    caller: &Environment<Expression>,
+) -> Result<ExpressionResult, String> {
+    let function = value.function();
+    if function.params.len() != args.len() {
+        return Err(format!(
+            "Expected {} arguments, found {}",
+            function.params.len(),
+            args.len()
+        ));
+    }
+    let actual_types = runtime_argument_types(&args)?;
+    for (index, (param, actual)) in function.params.iter().zip(&actual_types).enumerate() {
+        if &param.argument_type != actual {
+            return Err(format!(
+                "Argument {}: expected {}, found {}",
+                index + 1,
+                param.argument_type,
+                actual
+            ));
+        }
+    }
+
+    let body_env = match value {
+        FunctionValue::Named(_) => named_call_environment(caller),
+        FunctionValue::Closure { captured, .. } => {
+            let mut body_env = captured.clone();
+            body_env.push_lambda_scope();
+            body_env
+        }
+    };
+    call_function(function, args, body_env)
+}
+
+fn named_call_environment(caller: &Environment<Expression>) -> Environment<Expression> {
+    let mut body_env = Environment::new();
+    body_env.set_global_functions(caller.get_all_functions());
+    body_env
+}
+
+fn call_function(
+    function: &Function,
+    args: Vec<Expression>,
+    mut body_env: Environment<Expression>,
+) -> Result<ExpressionResult, String> {
+    let body = function
+        .body
+        .as_deref()
+        .ok_or_else(|| "Function has no body".to_string())?;
+    body_env.set_current_func(&FuncSignature::from_func(function));
+    for (param, value) in function.params.iter().zip(args) {
+        if let Type::TFunction(_, params) = &param.argument_type {
+            // Nested named functions inherit this table. Keep the function value intact.
+            body_env.map_callable(
+                FuncSignature {
+                    name: param.argument_name.clone(),
+                    argument_types: params.clone(),
+                },
+                Callable::Parameter(value.clone()),
+            );
+        }
+        body_env.map_variable(param.argument_name.clone(), false, value);
+    }
+
+    match execute_scoped_statement(body.clone(), &body_env)? {
+        Computation::Continue(_) if function.kind == Type::TVoid => {
+            Ok(ExpressionResult::Value(Expression::CVoid))
+        }
+        Computation::Continue(_) => Err("Function did not return a value".into()),
+        Computation::Return(value, _) => Ok(ExpressionResult::Value(value)),
+        Computation::PropagateError(error, _) => Ok(ExpressionResult::Propagate(error)),
+        Computation::BreakLoop(_) => Err("'break' used outside of a loop".into()),
+        Computation::ContinueLoop(_) => Err("'continue' used outside of a loop".into()),
+    }
+}
+
+fn eval_builtin(name: &str, args: Vec<Expression>) -> Result<ExpressionResult, String> {
+    let builtin = get_metabuiltins_table()
+        .get(name)
+        .ok_or_else(|| format!("Function {name} not found"))?;
+    let mut env = Environment::new();
+    let param_names: &[&str] = match name {
+        "input" | "input_int" | "input_real" => {
+            if let Some(prompt) = args.into_iter().next() {
+                let prompt = match prompt {
+                    string @ Expression::CString(_) => string,
+                    other => Expression::CString(format!("{other:?}")),
+                };
+                env.map_variable("prompt".to_string(), false, prompt);
+            }
+            return builtin_result(name, builtin(&mut env));
+        }
+        "open" => {
+            if args.is_empty() {
+                return Err("[Runtime Error] open expects at least 1 argument (path)".into());
+            }
+            for (param, value) in ["path", "mode", "content"].into_iter().zip(args) {
+                if !matches!(value, Expression::CString(_)) {
+                    return Err(format!("[Runtime Error] open {param} must be a string"));
+                }
+                env.map_variable(param.to_string(), false, value);
+            }
+            return builtin_result(name, builtin(&mut env));
+        }
+        "print" | "print_line" | "to_string" | "len" | "to_int" | "to_real" => &["value"],
+        "tuple_get" => &["value", "index"],
+        "join" => &["values", "sep"],
+        "to_string_fixed" => &["value", "places"],
+        "str_concat" => &["left", "right"],
+        _ => return Err(format!("Function {name} not found")),
+    };
+    if args.len() != param_names.len() {
+        let expected = if param_names.len() == 1 {
+            "1 argument"
+        } else {
+            "2 arguments"
+        };
+        return Err(format!("[Runtime Error] {name} expects exactly {expected}"));
+    }
+    for (param, value) in param_names.iter().zip(args) {
+        env.map_variable(param.to_string(), false, value);
+    }
+
+    let stmt = builtin(&mut env);
+    if matches!(name, "print" | "print_line") {
+        return Ok(ExpressionResult::Value(Expression::CVoid));
+    }
+    builtin_result(name, stmt)
+}
+
+fn builtin_result(name: &str, stmt: Statement) -> Result<ExpressionResult, String> {
+    match stmt {
+        Statement::Return(value) => Ok(ExpressionResult::Value(*value)),
+        _ => Err(format!(
+            "[Runtime Error] {name} builtin did not return a value"
+        )),
     }
 }
 

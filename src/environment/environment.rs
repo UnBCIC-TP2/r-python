@@ -1,14 +1,20 @@
-use crate::ir::ast::{FuncSignature, Function, Name, ValueConstructor};
+use crate::ir::ast::{FuncSignature, Function, Name, Type, ValueConstructor};
 use indexmap::IndexMap;
-use std::collections::{HashMap, LinkedList};
+use std::collections::{HashMap, HashSet, LinkedList};
 use std::fmt::Debug;
 
 #[derive(Clone)]
 pub struct Scope<A> {
     pub variables: HashMap<Name, (bool, A)>,
-    pub functions: HashMap<FuncSignature, Function>,
+    pub functions: HashMap<FuncSignature, Callable<A>>,
     pub adts: HashMap<Name, Vec<ValueConstructor>>,
     pub tests: IndexMap<Name, Function>,
+}
+
+#[derive(Clone)]
+pub enum Callable<A> {
+    Definition(Function),
+    Parameter(A),
 }
 
 impl<A: Clone> Scope<A> {
@@ -23,11 +29,6 @@ impl<A: Clone> Scope<A> {
 
     fn map_variable(&mut self, var: Name, mutable: bool, value: A) {
         self.variables.insert(var, (mutable, value));
-    }
-
-    fn map_function(&mut self, function: Function) {
-        let func_signature = FuncSignature::from_func(&function);
-        self.functions.insert(func_signature, function);
     }
 
     fn map_test(&mut self, test: Function) {
@@ -58,18 +59,35 @@ impl<A: Clone> Scope<A> {
         self.variables.remove(var).is_some()
     }
 
-    fn lookup_function(&self, func_signature: &FuncSignature) -> Option<&Function> {
-        self.functions.get(func_signature)
-    }
-
-    fn lookup_function_by_name(&self, name: &Name) -> Option<&Function> {
-        self.functions.iter().find_map(|(signature, function)| {
+    fn lookup_var_or_func(&self, name: &Name) -> Option<FuncOrVar<A>> {
+        if let Some(value) = self.lookup_var(name) {
+            return Some(FuncOrVar::Var(value));
+        }
+        self.functions.iter().find_map(|(signature, callable)| {
             if &signature.name == name {
-                Some(function)
+                Some(FuncOrVar::Func(callable.clone()))
             } else {
                 None
             }
         })
+    }
+
+    fn capture_immutables<'a>(&'a self, placeholder: &A, seen: &mut HashSet<&'a Name>) -> Self {
+        Self {
+            variables: self
+                .variables
+                .iter()
+                .filter(|(name, _)| seen.insert(name))
+                .map(|(name, (mutable, value))| {
+                    // A mutable name still shadows outer bindings, but its value is not captured.
+                    let captured = if *mutable { placeholder } else { value };
+                    (name.clone(), (*mutable, captured.clone()))
+                })
+                .collect(),
+            functions: self.functions.clone(),
+            adts: self.adts.clone(),
+            tests: IndexMap::new(),
+        }
     }
 
     fn lookup_test(&self, name: &Name) -> Option<&Function> {
@@ -84,16 +102,20 @@ impl<A: Clone> Scope<A> {
 #[derive(Clone)]
 pub struct Environment<A: Clone + Debug> {
     pub current_func: FuncSignature,
+    pub(crate) expected_return_type: Option<Type>,
     pub globals: Scope<A>,
     pub stack: LinkedList<Scope<A>>,
+    lambda_outer_depth: Option<usize>,
 }
 
 impl<A: Clone + Debug> Environment<A> {
     pub fn new() -> Environment<A> {
         Environment {
             current_func: FuncSignature::new(),
+            expected_return_type: None,
             globals: Scope::new(),
             stack: LinkedList::new(),
+            lambda_outer_depth: None,
         }
     }
 
@@ -109,7 +131,7 @@ impl<A: Clone + Debug> Environment<A> {
         self.current_func = func_signature.clone();
     }
 
-    pub fn set_global_functions(&mut self, global_functions: HashMap<FuncSignature, Function>) {
+    pub fn set_global_functions(&mut self, global_functions: HashMap<FuncSignature, Callable<A>>) {
         self.globals.functions = global_functions;
     }
 
@@ -121,10 +143,13 @@ impl<A: Clone + Debug> Environment<A> {
     }
 
     pub fn map_function(&mut self, function: Function) {
-        match self.stack.front_mut() {
-            None => self.globals.map_function(function),
-            Some(top) => top.map_function(function),
-        }
+        let signature = FuncSignature::from_func(&function);
+        self.map_callable(signature, Callable::Definition(function));
+    }
+
+    pub(crate) fn map_callable(&mut self, signature: FuncSignature, callable: Callable<A>) {
+        let scope = self.stack.front_mut().unwrap_or(&mut self.globals);
+        scope.functions.insert(signature, callable);
     }
 
     pub fn map_test(&mut self, test: Function) {
@@ -173,30 +198,24 @@ impl<A: Clone + Debug> Environment<A> {
     }
 
     pub fn lookup_function(&self, func_signature: &FuncSignature) -> Option<&Function> {
-        for scope in self.stack.iter() {
-            if let Some(func) = scope.lookup_function(func_signature) {
-                return Some(func);
-            }
+        match self.lookup_callable(func_signature)? {
+            Callable::Definition(function) => Some(function),
+            Callable::Parameter(_) => None,
         }
-        self.globals.lookup_function(func_signature)
+    }
+
+    pub(crate) fn lookup_callable(&self, signature: &FuncSignature) -> Option<&Callable<A>> {
+        self.stack
+            .iter()
+            .chain(std::iter::once(&self.globals))
+            .find_map(|scope| scope.functions.get(signature))
     }
 
     pub fn lookup_var_or_func(&self, name: &Name) -> Option<FuncOrVar<A>> {
-        for scope in self.stack.iter() {
-            if let Some(value) = scope.lookup_var(name) {
-                return Some(FuncOrVar::Var(value));
-            }
-            if let Some(func) = scope.lookup_function_by_name(name) {
-                return Some(FuncOrVar::Func(func.clone()));
-            }
-        }
-        if let Some(value) = self.globals.lookup_var(name) {
-            return Some(FuncOrVar::Var(value));
-        }
-        if let Some(func) = self.globals.lookup_function_by_name(name) {
-            return Some(FuncOrVar::Func(func.clone()));
-        }
-        None
+        self.stack
+            .iter()
+            .chain(std::iter::once(&self.globals))
+            .find_map(|scope| scope.lookup_var_or_func(name))
     }
 
     pub fn lookup_test(&self, name: &Name) -> Option<&Function> {
@@ -238,6 +257,39 @@ impl<A: Clone + Debug> Environment<A> {
         self.stack.push_front(Scope::new());
     }
 
+    pub(crate) fn push_lambda_scope(&mut self) {
+        self.lambda_outer_depth = Some(self.stack.len());
+        self.push();
+    }
+
+    pub(crate) fn capture_immutables(&self, placeholder: &A) -> Self {
+        let mut seen = HashSet::new();
+        let stack = self
+            .stack
+            .iter()
+            .map(|scope| scope.capture_immutables(placeholder, &mut seen))
+            .collect();
+        Self {
+            current_func: FuncSignature::new(),
+            expected_return_type: None,
+            globals: self.globals.capture_immutables(placeholder, &mut seen),
+            stack,
+            lambda_outer_depth: None,
+        }
+    }
+
+    /// Check whether a lookup within a lambda would have to search its outer scopes.
+    pub(crate) fn is_outside_lambda_scope(&self, name: &Name) -> bool {
+        self.lambda_outer_depth.is_some_and(|outer_depth| {
+            let local_scope_count = self.stack.len() - outer_depth;
+            !self
+                .stack
+                .iter()
+                .take(local_scope_count)
+                .any(|scope| scope.variables.contains_key(name))
+        })
+    }
+
     pub fn pop(&mut self) {
         self.stack.pop_front();
     }
@@ -262,7 +314,7 @@ impl<A: Clone + Debug> Environment<A> {
     }
 
     /// The type checker ensures that each function is defined only once.
-    pub fn get_all_functions(&self) -> HashMap<FuncSignature, Function> {
+    pub fn get_all_functions(&self) -> HashMap<FuncSignature, Callable<A>> {
         let mut all_functions = HashMap::new();
         for (func_signature, func) in &self.globals.functions {
             all_functions.insert(func_signature.clone(), func.clone());
@@ -276,8 +328,8 @@ impl<A: Clone + Debug> Environment<A> {
     }
 }
 
-pub enum FuncOrVar<A: Clone + Debug> {
-    Func(Function),
+pub enum FuncOrVar<A> {
+    Func(Callable<A>),
     Var((bool, A)),
 }
 

@@ -1,4 +1,7 @@
 use std::fmt;
+use std::rc::Rc;
+
+use crate::interpreter::expression_eval::FunctionValue;
 
 // Type alias for variable and function names
 pub type Name = String;
@@ -171,6 +174,9 @@ pub enum Expression {
     // Function call
     FuncCall(Name, Vec<Expression>),
 
+    // Call whose target is an arbitrary expression (e.g. f(1)(2), (lambda ... end)(5))
+    IndirectCall(Box<Expression>, Vec<Expression>),
+
     // Arithmetic expressions over numbers
     Add(Box<Expression>, Box<Expression>),
     Sub(Box<Expression>, Box<Expression>),
@@ -200,8 +206,11 @@ pub enum Expression {
     IsNothing(Box<Expression>),
     Propagate(Box<Expression>),
 
-    //Lambda expression
+    // Lambda syntax
     Lambda(Function),
+
+    // Evaluated function value. The parser only produces Lambda for anonymous functions.
+    FunctionValue(Rc<FunctionValue>),
 
     // List value
     ListValue(Vec<Expression>),
