@@ -234,6 +234,23 @@ mod statement_tests {
         assert_eq!(result, expected);
     }
 
+    // ADD PATTERN MATCHING: valida os formatos de Pattern suportados pelo parser.
+    #[test]
+    fn test_match_patterns() {
+        let input = "match value of case 1: result = 10; case (x, _): result = x; case [a, b]: result = a; case Circle(radius): result = radius; end";
+        let (rest, result) = parse_statement(input).unwrap();
+        assert_eq!(rest, "");
+
+        assert!(matches!(
+            result,
+            Statement::Match { cases, .. }
+                if matches!(cases[0].0, Pattern::Literal(Expression::CInt(1)))
+                    && matches!(cases[1].0, Pattern::Tuple(_))
+                    && matches!(cases[2].0, Pattern::List(_))
+                    && matches!(cases[3].0, Pattern::Constructor(ref name, _) if name == "Circle")
+        ));
+    }
+
     #[test]
     fn test_for_statements() {
         let input = "for x in range: x = x + 1; end";
