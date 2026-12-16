@@ -20,12 +20,13 @@ RPython is a statically typed, interpreted language with Python-inspired syntax.
 6. [Standard Library (Metabuiltins)](#standard-library-metabuiltins)
 7. [Error Handling](#error-handling)
 8. [Algebraic Data Types](#algebraic-data-types)
-9. [Test Blocks](#test-blocks)
-10. [Project Architecture](#project-architecture)
-11. [Build & Test](#build--test)
-12. [Running Programs](#running-programs)
-13. [Current Limitations](#current-limitations)
-14. [Contributing](#contributing)
+9. [Pattern Matching](#pattern-matching)
+10. [Test Blocks](#test-blocks)
+11. [Project Architecture](#project-architecture)
+12. [Build & Test](#build--test)
+13. [Running Programs](#running-programs)
+14. [Current Limitations](#current-limitations)
+15. [Contributing](#contributing)
 
 ---
 
@@ -246,9 +247,7 @@ RPython provides two monadic types for representing optional or fallible values:
 
 ## Algebraic Data Types
 
-ADTs can be declared with multiple constructors. Pattern matching is not yet implemented; values are constructed and passed around opaquely.
-
-> **Current limitation:** ADT declarations are parsed as types but cannot yet be declared as top-level statements. The syntax shown below is the planned syntax; it is not yet functional.
+ADTs can be declared with multiple constructors. Constructor values can be inspected through pattern matching, including constructor argument captures.
 
 ```text
 data Shape:
@@ -258,6 +257,94 @@ end
 
 val c = Circle(5);
 val r = Rectangle(3, 4);
+```
+
+The AST, parser, type checker and interpreter now include support for constructor patterns. Constructor values can be matched and their arguments can be captured, for example:
+
+```text
+match shape of
+    case Circle(radius):
+        print_line(radius);
+    case Rectangle(width, height):
+        print_line(width * height);
+end
+```
+
+> **Note:** ADT declaration syntax at the top level is still limited by the current statement grammar. The constructor-pattern support is implemented in the AST, parser, type checker and interpreter layers.
+
+---
+
+## Pattern Matching
+
+RPython supports pattern matching through the `match`, `case`, `of` and `end` syntax.
+
+```text
+match value of
+    case pattern1:
+        statement1;
+    case pattern2:
+        statement2;
+    case _:
+        default_statement;
+end
+```
+
+The following pattern forms are supported:
+
+- literal patterns, such as `case 1:`;
+- variable patterns, such as `case value:`;
+- wildcard patterns using `_`;
+- tuple patterns, such as `case (x, y):`;
+- list patterns, such as `case [first, second]:`;
+- constructor patterns, such as `case Just(value):`;
+- nested combinations of these patterns.
+
+Example using a tuple, a list, a `Just` constructor and several captures:
+
+```text
+var data = (2, [3, 5], Just(10), "approved");
+
+match data of
+    case (0, _, _, _):
+        print_line("zero value");
+    case (number, [first, second], Just(radius), status):
+        print_line("complete case");
+        print_line(number + first + second + radius);
+        print_line(status);
+    case (_, _, Nothing, status):
+        print_line("no inner value");
+        print_line(status);
+    case _:
+        print_line("default case");
+end
+```
+
+The interpreter evaluates cases from top to bottom and executes only the first compatible case. Variables captured by a pattern are placed in a temporary scope and are removed when the case finishes.
+
+The implementation is distributed across the compiler pipeline:
+
+- `src/ir/ast.rs` defines `Pattern` and `Statement::Match`;
+- `src/parser/` parses Match statements and patterns;
+- `src/type_checker/` validates pattern and capture types;
+- `src/interpreter/statement_execute.rs` executes Match statements at runtime;
+- `src/interpreter/expression_eval.rs` evaluates constructor values;
+- `src/pretty_print/` formats patterns and Match statements;
+- `src/main.rs` provides AST and typed-AST inspection commands.
+
+The focused tests can be executed with:
+
+```bash
+cargo test --test parser_tests
+cargo test --test type_checker_match_tests
+cargo test --test interpreter_match_tests
+```
+
+Additional explanations are available in:
+
+```text
+docs/PATTERN_MATCHING.md
+docs/EXPLICACAO_COMPLETA_INTERPRETADOR_MATCH.md
+docs/EXPLICACAO_DETALHADA_TYPE_CHECKER.md
 ```
 
 ---
@@ -305,8 +392,8 @@ src/
 - **`parser/parser_stmt.rs`** — Parses statements (`if`, `while`, `for`, `def`, `break`, `continue`, etc.).
 - **`parser/parser_expr.rs`** — Parses expressions (literals, operators, function calls).
 - **`type_checker/`** — Validates types; checks function signatures and return types.
-- **`interpreter/statement_execute.rs`** — Executes statements; handles loops with `break`/`continue`.
-- **`interpreter/expression_eval.rs`** — Evaluates expressions; dispatches metabuiltin calls.
+- **`interpreter/statement_execute.rs`** — Executes statements, Match cases, captures and loop control flow.
+- **`interpreter/expression_eval.rs`** — Evaluates expressions, constructor values and metabuiltin calls.
 - **`stdlib/standard_library.rs`** — Implements the metabuiltins table and its built-in functions.
 - **`pretty_print/`** — AST-to-source formatter (see below).
 
@@ -357,6 +444,11 @@ cargo build
 # Run all tests
 cargo test
 
+# Run the pattern matching tests
+cargo test --test parser_tests
+cargo test --test type_checker_match_tests
+cargo test --test interpreter_match_tests
+
 # Run tests with output (useful for debugging)
 cargo test -- --nocapture
 ```
@@ -373,6 +465,15 @@ RPython includes a CLI to execute `.rpy` files directly:
 # Run a program
 cargo run -- path/to/program.rpy
 
+# Run the complete pattern matching example
+cargo run -- examples/match_interpreter_complete.rpy
+
+# Print the AST generated by the parser
+cargo run -- --ast path/to/program.rpy
+
+# Type-check and print the typed AST
+cargo run -- --typed-ast path/to/program.rpy
+
 # Or build first, then run the binary
 cargo build --release
 ./target/release/r-python path/to/program.rpy
@@ -385,12 +486,12 @@ The interpreter reads from stdin and writes to stdout, making it suitable for au
 ## Current Limitations
 
 1. **No module system:** all code lives in a single file.
-2. **No pattern matching:** ADT constructors can be built but not destructured.
+2. **No exhaustiveness analysis:** pattern matching is implemented, but the type checker does not yet prove that all possible values are covered. If no case matches at runtime, the interpreter reports an error.
 3. **No comments:** the parser does not support `#` or any comment syntax.
 4. **No interactive REPL:** only file-based execution is supported.
 5. **Limited error messages:** parser and type checker errors are functional but not always user-friendly.
 6. **No tail-call optimization:** deep recursion may overflow the stack.
-7. **Maybe/Result constructors:** supported as expression syntax, but values cannot be destructured without pattern matching.
+7. **ADT statement syntax:** constructor patterns are supported, but top-level ADT declaration syntax remains limited by the current statement grammar.
 8. **Small standard library:** only a small set of metabuiltins is available (basic I/O, conversions, simple string/list helpers); there are no rich libraries for math, dates/times, networking, etc.
 9. **No exceptions:** there is no `try`/`catch` mechanism or exception hierarchy; errors are represented via `Maybe`/`Result` types or abort execution with an error message.
 10. **No objects or methods:** there are no classes, interfaces, or method calls; programs are written with functions, lists/tuples, and algebraic data types.
